@@ -12,6 +12,11 @@ on:
         description: "Selected images, comma separated; match images.txt including --platform"
         type: string
         required: false
+      sync_engine:
+        description: "Transfer engine (docker = legacy rollback, auto = hybrid)"
+        type: choice
+        default: docker
+        options: [docker, auto]
       pull_timeout:
         description: "Pull timeout in minutes (1-120)"
         type: string
@@ -47,6 +52,8 @@ jobs:
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      SYNC_ENGINE: ${{ inputs.sync_engine || vars.SYNC_ENGINE || 'docker' }}
     concurrency:
       group: docker-image-pusher
       cancel-in-progress: false
@@ -83,13 +90,13 @@ jobs:
         echo "=============================================================================="
 
     - name: 清理原有配置中不需要的软件
-      if: steps.plan.outputs.needs_sync == 'true'
+      if: steps.plan.outputs.needs_sync == 'true' && env.SYNC_ENGINE == 'docker'
       run: |
         set -euo pipefail
         sudo rm -rf /usr/share/dotnet /opt/ghc
 
     - name: 检查磁盘布局
-      if: steps.plan.outputs.needs_sync == 'true'
+      if: steps.plan.outputs.needs_sync == 'true' && env.SYNC_ENGINE == 'docker'
       id: disk
       run: |
         set -euo pipefail
@@ -168,6 +175,16 @@ jobs:
         done
         df -i /
 
+
+    - name: Prepare Skopeo for opt-in hybrid mode
+      if: steps.plan.outputs.needs_sync == 'true' && env.SYNC_ENGINE == 'auto'
+      run: |
+        set -euo pipefail
+        if ! command -v skopeo >/dev/null; then
+          timeout 300 sudo apt-get update -qq
+          timeout 300 sudo apt-get install -y --no-install-recommends skopeo
+        fi
+        skopeo --version
 
     - name: Build and push image Aliyun
       if: steps.plan.outputs.needs_sync == 'true'

@@ -2,6 +2,8 @@
 from collections import deque
 import json
 import os
+import re
+import tempfile
 from pathlib import Path
 import signal
 import subprocess
@@ -59,20 +61,23 @@ def logged(args, stage, timeout, password=None):
         raise CommandError(stage, code, "".join(tail))
 
 def classify(exc):
-    text = exc.tail
+    text = re.sub(r"\bsha256:[a-f0-9]{64}\b", "", exc.tail)
+    text = "\n".join(line for line in text.splitlines() if not re.search(r"copying blob|pulling fs layer|download complete|pull complete|: preparing$|: waiting$|: pushed$", line))
     if any(x in text for x in ("no space left", "disk quota exceeded", "read-only file system",
                                 "cannot connect to the docker daemon", "error during connect")):
         return "global"
     if exc.stage == "login":
         return "global"
-    if exc.stage == "push" and any(x in text for x in ("unauthorized", "authentication required", "denied: requested access")):
+    if exc.stage in ("push", "skopeo-copy") and any(x in text for x in ("unauthorized", "authentication required", "denied: requested access")):
         return "global"
     if any(x in text for x in ("manifest unknown", "manifest for", "no matching manifest",
                                 "not found", "invalid reference format", "unauthorized", "pull access denied")):
         return "permanent"
-    if exc.code == 124 or any(x in text for x in ("timeout", "timed out", "connection reset",
+    if exc.code != 124 and any(x in text for x in ("blob type invalid", "unsupported media type", "manifest invalid", "unsupported manifest", "manifest type not supported", "compression format not supported")):
+        return "compatibility"
+    if exc.code == 124 or re.search(r"\b(?:429|502|503|504)\b", text) or any(x in text for x in ("timeout", "timed out", "connection reset",
           "connection refused", "temporary failure", "unexpected eof", "too many requests",
-          "toomanyrequests", "429", "502", "503", "504", "tls handshake", "i/o timeout", "eof")):
+          "toomanyrequests", "tls handshake", "i/o timeout", "eof")):
         return "temporary"
     return "permanent"
 
@@ -162,8 +167,9 @@ def bounded_minutes(name):
 def write_summary(results, rows):
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         good = sum(x[1] == "success" for x in results)
+        skipped = sum(x[1] == "skipped" for x in results)
         bad = sum(x[1] == "failed" for x in results)
-        out.write(f"\n## Copy results\n\nSuccess: **{good}** | Failed: **{bad}** | Not run: **{len(rows)-len(results)}**\n\n")
+        out.write(f"\n## Copy results\n\nSuccess: **{good}** | Unchanged: **{skipped}** | Failed: **{bad}** | Not run: **{len(rows)-len(results)}**\n\n")
         out.write("| Image | Platform | Result | Seconds | Reason |\n|---|---|---|---:|---|\n")
         for row, state, seconds, reason in results:
             out.write(f"| {row['source']} | {row['platform'] or 'default'} | {state} | {seconds} | {reason} |\n")
@@ -182,18 +188,31 @@ def main():
     push_seconds = bounded_minutes("PUSH_TIMEOUT_MINUTES")
     if not user or not password:
         raise GlobalError("Missing destination credentials")
+    engine = os.environ.get("SYNC_ENGINE", "docker")
+    if engine not in ("docker", "auto"):
+        raise ValueError("SYNC_ENGINE must be docker or auto")
     rows = plan["pending"]
     results = []
     global_failure = False
+    auth_dir = None
+    hybrid = None
     try:
         disk_check()
         logged(["docker", "login", "--username", user, "--password-stdin", registry], "login", 60, password)
+        if engine == "auto":
+            from sync_hybrid import Hybrid
+            auth_dir = tempfile.TemporaryDirectory(prefix="image-sync-auth-")
+            hybrid = Hybrid(registry, namespace, str(Path(auth_dir.name) / "auth.json"), pull_seconds, push_seconds)
+            hybrid.login(user, password)
         for index, row in enumerate(rows, 1):
             print(f"\n[{index}/{len(rows)}] {row['source']} ({row['platform'] or 'default'})", flush=True)
             start = time.monotonic()
             state, reason = "success", "-"
             try:
-                copy_one(row, registry, namespace, pull_seconds, push_seconds)
+                if hybrid:
+                    state, reason = hybrid.copy(row)
+                else:
+                    copy_one(row, registry, namespace, pull_seconds, push_seconds)
             except GlobalError:
                 state, reason, global_failure = "failed", "global storage/daemon/auth/cleanup error", True
             except CommandError as exc:
@@ -208,9 +227,11 @@ def main():
         global_failure = True
     finally:
         write_summary(results, rows)
+        if auth_dir is not None:
+            auth_dir.cleanup()
         subprocess.run(["docker", "logout", registry], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=30)
-    if global_failure or len(results) != len(rows) or any(x[1] != "success" for x in results):
+    if global_failure or len(results) != len(rows) or any(x[1] not in ("success", "skipped") for x in results):
         raise SystemExit(1)
 
 if __name__ == "__main__":

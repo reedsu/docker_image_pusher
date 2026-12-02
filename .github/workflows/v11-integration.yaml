@@ -1,0 +1,36 @@
+name: V1.1 isolated integration
+on:
+  push:
+    branches: ['enhancement/sync-v1-1']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/v11-integration.yaml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit and integration logic
+        run: python3 -m unittest discover -s tests -v
+      - name: Prepare Skopeo
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            timeout 300 sudo apt-get update -qq
+            timeout 300 sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
+      - name: Isolated real registry copy and repeat skip
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 tests/v11_smoke.py
