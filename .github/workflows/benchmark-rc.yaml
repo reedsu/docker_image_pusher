@@ -1,0 +1,48 @@
+name: Validate Home Assistant fallback (V1.1 RC)
+on:
+  push:
+    branches: ['benchmark/v1-1-alpha']
+    paths: ['.github/workflows/benchmark-rc.yaml', 'benchmarks/skopeo_rc.py', 'benchmarks/test_skopeo_rc.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/benchmark/v1-1-alpha'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify fallback routing
+        run: python3 -m unittest discover -s benchmarks -p 'test_skopeo_rc.py' -v
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            timeout 300 sudo apt-get update -qq
+            timeout 300 sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
+          docker version --format '{{.Server.Version}}'
+          df -hT /
+      - name: Home Assistant compatibility and fallback
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 benchmarks/skopeo_rc.py
+      - name: Upload RC report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skopeo-rc-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/skopeo-rc.json
+          if-no-files-found: warn
+          retention-days: 14
