@@ -22,13 +22,19 @@ GIB = 1024**3
 def classify(code, message):
     if code == 0:
         return "success"
-    low = message.lower()
-    if code == 124 or any(x in low for x in ("timeout", "timed out", "connection reset", "too many requests", "429", "503", "502", "unexpected eof")):
-        return "transient"
+    # Ignore SHA identifiers and progress lines: a hex digest may contain 429/503.
+    lines = [re.sub(r"\bsha256:[a-f0-9]{64}\b", "", x.lower())
+             for x in message.splitlines()
+             if not re.search(r"copying blob|pulling fs layer|download complete|pull complete|: preparing$|: waiting$|: pushed$", x.lower())]
+    low = "\n".join(lines)
     if any(x in low for x in ("unauthorized", "authentication required", "denied", "no space left", "insufficient disk")):
         return "global"
+    if code == 124:
+        return "transient"
     if any(x in low for x in ("blob type invalid", "unsupported media type", "manifest invalid", "unsupported manifest", "manifest format", "manifest type not supported", "compression format not supported")):
         return "compatibility"
+    if any(x in low for x in ("timeout", "timed out", "connection reset", "too many requests", "unexpected eof", "connection refused", "temporary failure", "tls handshake timeout")) or re.search(r"\b(?:http(?:/\d(?:\.\d)?)?\s+|(?:status(?: code)?|response(?: status)?)\s*[:=]?\s*)(?:429|502|503|504)\b|\b(?:429 too many requests|502 bad gateway|503 service unavailable|504 gateway timeout)\b",low):
+        return "transient"
     return "unknown"
 
 def fallback_allowed(code, message):
