@@ -1,0 +1,48 @@
+name: Benchmark Mihomo (V1.1 Alpha)
+
+on:
+  push:
+    branches: ['benchmark/v1-1-alpha']
+    paths: ['.github/workflows/benchmark.yaml', 'benchmarks/mihomo_benchmark.py']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/benchmark/v1-1-alpha' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 145
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate script
+        run: python3 -m py_compile benchmarks/mihomo_benchmark.py
+      - name: Install Skopeo
+        run: |
+          set -euo pipefail
+          timeout 300 sudo apt-get update -qq
+          timeout 300 sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version
+          docker version --format '{{.Server.Version}}'
+      - name: Compare three transfer methods
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 benchmarks/mihomo_benchmark.py
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-benchmark-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mihomo-benchmark.json
+          if-no-files-found: warn
+          retention-days: 14

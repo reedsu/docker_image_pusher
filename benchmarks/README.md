@@ -1,0 +1,7 @@
+# Mihomo V1.1 Alpha — isolated benchmark
+
+This branch contains a separate benchmark workflow; the production Docker workflow and images.txt are unchanged. A push changing the benchmark workflow/script on this branch triggers the test. It also shares the production sync concurrency group.
+
+The source is pinned to the exact Mihomo digest logged in Action #70, resolved to linux/amd64. Tests run sequentially on one runner: Docker upload concurrency 5, Docker concurrency 1, and Skopeo registry copy. Each writes a unique tag in a dedicated test repository (benchmark-mihomo-docker5, benchmark-mihomo-docker1, benchmark-mihomo-skopeo). No production tags are written. Alibaba ACR must permit creating these repositories or they must already exist; they may remain after the benchmark. No remote delete is performed. 
+
+Each transfer has a 35-minute deadline, and failures do not stop the remaining methods. Source and destination platform, rootfs diff IDs and container configuration are compared. The report records time, runner egress, and reuse log signals. Separate repositories are not a guarantee of a cold upload: cross-repository mounting/deduplication and registry-side caching can affect results. The whole-runner TX counter is indicative, not an exact measurement. Skopeo copy includes pulling source layers while Docker push excludes pull. Compare accordingly. A single run is exploratory, not conclusive.
