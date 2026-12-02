@@ -4,3 +4,5 @@ This branch preserves V1.0 planning, mapping, artifacts and failure compensation
 
 ## Review hardening
 Skip requires matching compressed blob digests and sizes, compression family, config digest, platform and ordered diff IDs. The actual config bytes are hashed and size-checked. Skopeo success requires preserved manifest digest; Docker success checks config/rootfs metadata after a pinned pull and push. Recompressed Zstd destinations can require a fresh transfer even if rootfs matches. This is intentional until a trusted verification ledger exists. Added real pinned Home Assistant Zstd test in an isolated target, with 5-minute push attempt timeout and existing limited retries. No production mirror writes. Full layer readback and QNAP pull remain separate acceptance checks.
+
+Login transport failures also use bounded retries (10s and 30s backoff); explicit auth failures and unclassified login errors stop safely. The first hardened smoke run failed before any copy due to a Docker login connection reset at Aliyun's auth endpoint.

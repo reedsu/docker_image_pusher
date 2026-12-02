@@ -5,7 +5,7 @@ import tempfile
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from sync_hybrid import Hybrid,equivalent,skip_equivalent,route
-from sync_images import logged,disk_check
+from sync_images import logged,disk_check,login_registry
 from plan_sync import mappings,destination_id
 
 def main():
@@ -22,7 +22,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="v11-smoke-") as tmp:
         h=Hybrid(registry,ns,str(Path(tmp)/"auth.json"),600,900)
         h.login(user,password)
-        logged(["docker","login","--username",user,"--password-stdin",registry],"login",60,password)
+        login_registry(registry,user,password)
         try:
             _,src=h.inspect("docker.io/metacubex/mihomo:latest","linux/amd64")
             current=h.target_meta(registry+"/"+ns+"/mihomo:latest","linux/amd64")

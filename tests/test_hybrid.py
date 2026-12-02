@@ -63,6 +63,17 @@ class HybridTests(unittest.TestCase):
             self.assertIn("--config",cmd.call_args.args[0])
         with patch("sync_hybrid.subprocess.check_output",side_effect=[raw,raw,cfg+b" "]):
             with self.assertRaises(ValueError): h.inspect("docker.io/library/python:latest","linux/amd64")
+    def test_login_network_retry(self):
+        with patch("sync_images.logged",side_effect=[legacy.CommandError("login",1,"read: connection reset by peer"),None]) as log,patch("sync_images.time.sleep"):
+            legacy.login_registry("registry.example","user","password")
+            self.assertEqual(log.call_count,2)
+        with patch("sync_images.logged",side_effect=legacy.CommandError("login",1,"unauthorized")) as log,patch("sync_images.time.sleep"):
+            with self.assertRaises(legacy.GlobalError): legacy.login_registry("registry.example","user","password")
+            log.assert_called_once()
+    def test_skopeo_login_retry(self):
+        with patch("sync_images.logged",side_effect=[legacy.CommandError("login",124,""),None]) as log,patch("sync_images.time.sleep"):
+            self.h.login("user","password")
+            self.assertEqual(log.call_count,2)
     def test_http_status_not_arbitrary_number(self):
         self.assertEqual(legacy.classify(legacy.CommandError("skopeo-copy",1,"fatal: layer size 503 bytes")),"permanent")
         self.assertEqual(legacy.classify(legacy.CommandError("skopeo-copy",1,"HTTP status code: 503")),"temporary")

@@ -92,8 +92,8 @@ class Hybrid:
         self.push_seconds=push_seconds
 
     def login(self,user,password):
-        legacy.logged(["skopeo","login","--authfile",self.authfile,"--username",user,
-                       "--password-stdin",self.registry],"login",60,password)
+        legacy.retry(lambda:legacy.logged(["skopeo","login","--authfile",self.authfile,"--username",user,
+                       "--password-stdin",self.registry],"login",60,password),"login")
 
     def inspect(self,ref,platform,target=False):
         def get(ref,*kind):

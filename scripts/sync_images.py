@@ -66,7 +66,7 @@ def classify(exc):
     if any(x in text for x in ("no space left", "disk quota exceeded", "read-only file system",
                                 "cannot connect to the docker daemon", "error during connect")):
         return "global"
-    if exc.stage == "login":
+    if exc.stage == "login" and any(x in text for x in ("unauthorized","authentication required","denied","invalid credentials","incorrect username","incorrect password")):
         return "global"
     if exc.stage in ("push", "skopeo-copy") and any(x in text for x in ("unauthorized", "authentication required", "denied: requested access", "requested access to the resource is denied", "access denied", "invalid credentials")):
         return "global"
@@ -79,7 +79,7 @@ def classify(exc):
           "connection refused", "temporary failure", "unexpected eof", "too many requests",
           "toomanyrequests", "tls handshake", "i/o timeout", "eof")):
         return "temporary"
-    return "permanent"
+    return "global" if exc.stage == "login" else "permanent"
 
 def retry(operation, stage):
     for attempt in range(len(DELAYS)+1):
@@ -93,6 +93,9 @@ def retry(operation, stage):
                 raise
             print(f"{stage}: transient error; retry {attempt+1} after {DELAYS[attempt]}s", flush=True)
             time.sleep(DELAYS[attempt])
+
+def login_registry(registry,user,password):
+    retry(lambda: logged(["docker","login","--username",user,"--password-stdin",registry],"login",60,password),"login")
 
 def disk_check():
     try:
@@ -198,7 +201,7 @@ def main():
     hybrid = None
     try:
         disk_check()
-        logged(["docker", "login", "--username", user, "--password-stdin", registry], "login", 60, password)
+        login_registry(registry,user,password)
         if engine == "auto":
             from sync_hybrid import Hybrid
             auth_dir = tempfile.TemporaryDirectory(prefix="image-sync-auth-")
