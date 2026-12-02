@@ -1,0 +1,50 @@
+name: Validate Skopeo (V1.1 Beta)
+
+on:
+  push:
+    branches: ['benchmark/v1-1-alpha']
+    paths: ['.github/workflows/benchmark-beta.yaml', 'benchmarks/skopeo_beta.py', 'benchmarks/test_skopeo_beta.py']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/benchmark/v1-1-alpha'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit tests for conservative content detection
+        run: python3 -m unittest discover -s benchmarks -p test_skopeo_beta.py -v
+      - name: Prepare Skopeo
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            timeout 300 sudo apt-get update -qq
+            timeout 300 sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
+          df -hT / /tmp
+      - name: Verify Python, Home Assistant, ARM64 Alist and existing Mihomo
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 benchmarks/skopeo_beta.py
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skopeo-beta-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/skopeo-beta.json
+          if-no-files-found: warn
+          retention-days: 14
