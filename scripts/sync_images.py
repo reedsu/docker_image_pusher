@@ -68,14 +68,14 @@ def classify(exc):
         return "global"
     if exc.stage == "login":
         return "global"
-    if exc.stage in ("push", "skopeo-copy") and any(x in text for x in ("unauthorized", "authentication required", "denied: requested access")):
+    if exc.stage in ("push", "skopeo-copy") and any(x in text for x in ("unauthorized", "authentication required", "denied: requested access", "requested access to the resource is denied", "access denied", "invalid credentials")):
         return "global"
     if any(x in text for x in ("manifest unknown", "manifest for", "no matching manifest",
                                 "not found", "invalid reference format", "unauthorized", "pull access denied")):
         return "permanent"
     if exc.code != 124 and any(x in text for x in ("blob type invalid", "unsupported media type", "manifest invalid", "unsupported manifest", "manifest type not supported", "compression format not supported")):
         return "compatibility"
-    if exc.code == 124 or re.search(r"\b(?:429|502|503|504)\b", text) or any(x in text for x in ("timeout", "timed out", "connection reset",
+    if exc.code == 124 or re.search(r"\b(?:http(?:/\d(?:\.\d)?)?\s+|(?:status(?: code)?|response(?: status)?)\s*[:=]?\s*)(?:429|502|503|504)\b|\b(?:429 too many requests|502 bad gateway|503 service unavailable|504 gateway timeout)\b|^\s*(?:429|502|503|504)\s*$", text) or any(x in text for x in ("timeout", "timed out", "connection reset",
           "connection refused", "temporary failure", "unexpected eof", "too many requests",
           "toomanyrequests", "tls handshake", "i/o timeout", "eof")):
         return "temporary"

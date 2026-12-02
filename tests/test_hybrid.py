@@ -1,16 +1,17 @@
 import sys
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import sync_images as legacy
-from sync_hybrid import canonical,select_manifest,equivalent,route,Hybrid,GZIP,ZSTD
+from sync_hybrid import canonical,select_manifest,equivalent,skip_equivalent,digest,route,Hybrid,GZIP,ZSTD
 from plan_sync import mappings,incremental,select
 
 def d(x): return "sha256:"+x*64
 def meta(types=None):
     return {"manifest":d("a"),"config":d("b"),"platform":"linux/amd64",
-            "diff_ids":[d("c")],"layers":[d("d")],"types":types or [next(iter(GZIP))],"supported":True}
+            "diff_ids":[d("c")],"layers":[d("d")],"sizes":[42],"types":types or [next(iter(GZIP))],"supported":True}
 
 class HybridTests(unittest.TestCase):
     def setUp(self):
@@ -18,6 +19,8 @@ class HybridTests(unittest.TestCase):
         self.row={"source":"python:3.11-slim","platform":"","target":"python:3.11-slim"}
         self.pinned="docker.io/library/python@"+d("a")
         self.h.inspect=Mock(return_value=(self.pinned,meta()))
+        disk=patch("sync_images.disk_check")
+        disk.start();self.addCleanup(disk.stop)
     def test_normalization(self):
         self.assertEqual(canonical("nginx:latest"),"docker.io/library/nginx:latest")
         self.assertEqual(canonical("x/y:1"),"docker.io/x/y:1")
@@ -34,6 +37,35 @@ class HybridTests(unittest.TestCase):
         self.assertFalse(equivalent(meta(),dict(meta(),diff_ids=[d("f")])))
         self.assertFalse(equivalent(meta(),None))
         self.assertFalse(equivalent(meta(),dict(meta(),supported=False)))
+    def test_strict_skip(self):
+        self.assertTrue(skip_equivalent(meta(),dict(meta(),manifest=d("e"))))
+        self.assertFalse(skip_equivalent(meta(),dict(meta(),layers=[d("f")])))
+        self.assertFalse(skip_equivalent(meta(),dict(meta(),sizes=[99])))
+        self.assertFalse(skip_equivalent(meta(),meta([next(iter(ZSTD))])))
+    def test_recompressed_not_skipped(self):
+        self.h.target_meta=Mock(side_effect=[dict(meta(),layers=[d("f")]),meta()])
+        with patch("sync_images.logged") as log:
+            self.assertEqual(self.h.copy(self.row)[0],"success")
+            log.assert_called_once()
+    def test_skopeo_manifest_mismatch(self):
+        self.h.target_meta=Mock(side_effect=[None,dict(meta(),manifest=d("e"))])
+        with patch("sync_images.logged"):
+            with self.assertRaises(legacy.CommandError): self.h.copy(self.row)
+    def test_raw_config_integrity(self):
+        cfg=json.dumps({"os":"linux","architecture":"amd64","rootfs":{"type":"layers","diff_ids":[d("c")]}}).encode()
+        raw=json.dumps({"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",
+                        "config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":digest(cfg),"size":len(cfg)},
+                        "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":d("d"),"size":42}]}).encode()
+        h=Hybrid("registry.example","test","/tmp/auth",60,60)
+        with patch("sync_hybrid.subprocess.check_output",side_effect=[raw,raw,cfg]) as cmd:
+            self.assertEqual(h.inspect("docker.io/library/python:latest","linux/amd64")[1]["config"],digest(cfg))
+            self.assertIn("--raw",cmd.call_args.args[0])
+            self.assertIn("--config",cmd.call_args.args[0])
+        with patch("sync_hybrid.subprocess.check_output",side_effect=[raw,raw,cfg+b" "]):
+            with self.assertRaises(ValueError): h.inspect("docker.io/library/python:latest","linux/amd64")
+    def test_http_status_not_arbitrary_number(self):
+        self.assertEqual(legacy.classify(legacy.CommandError("skopeo-copy",1,"fatal: layer size 503 bytes")),"permanent")
+        self.assertEqual(legacy.classify(legacy.CommandError("skopeo-copy",1,"HTTP status code: 503")),"temporary")
     def test_skip_no_write(self):
         self.h.target_meta=Mock(return_value=meta())
         with patch("sync_images.logged") as log,patch("sync_images.copy_one") as docker:

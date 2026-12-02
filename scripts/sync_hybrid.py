@@ -68,12 +68,17 @@ def metadata(manifest,cfg,manifest_digest,platform):
     safe=all(t in GZIP|ZSTD for t in types) and not any(x.get("urls") for x in layers)
     return {"manifest":manifest_digest,"config":c["digest"],"platform":platform,
             "diff_ids":diffs,"layers":[x["digest"] for x in layers],
-            "types":types,"supported":safe}
+            "types":types,"sizes":[x["size"] for x in layers],"supported":safe}
 
 def equivalent(a,b):
     # Remote metadata equivalence, not a complete layer-download audit.
     return bool(a and b and a["supported"] and b["supported"] and
                 all(a[k]==b[k] for k in ("config","platform","diff_ids")))
+
+def skip_equivalent(a,b):
+    # Recompressed layers must not be silently treated as identical blobs.
+    return bool(equivalent(a,b) and a["layers"]==b["layers"] and a["sizes"]==b["sizes"]
+                and [t in ZSTD for t in a["types"]]==[t in ZSTD for t in b["types"]])
 
 def route(meta):
     return "skopeo" if meta["supported"] and all(t in GZIP for t in meta["types"]) else "docker"
@@ -91,8 +96,8 @@ class Hybrid:
                        "--password-stdin",self.registry],"login",60,password)
 
     def inspect(self,ref,platform,target=False):
-        def get(ref,kind):
-            return subprocess.check_output(["skopeo","inspect","--authfile",self.authfile,kind,
+        def get(ref,*kind):
+            return subprocess.check_output(["skopeo","inspect","--authfile",self.authfile,*kind,
                                             "docker://"+ref],stderr=subprocess.DEVNULL,
                                             timeout=min(90,self.pull_seconds))
         raw=get(ref,"--raw")
@@ -109,8 +114,12 @@ class Hybrid:
         raw=get(pinned,"--raw")
         if digest(raw)!=selected:
             raise ValueError("Manifest digest mismatch")
-        cfg=json.loads(get(pinned,"--config"))
-        return pinned,metadata(json.loads(raw),cfg,selected,platform)
+        manifest=json.loads(raw)
+        cfg_bytes=get(pinned,"--raw","--config")
+        desc=manifest["config"]
+        if digest(cfg_bytes)!=desc["digest"] or len(cfg_bytes)!=desc["size"]:
+            raise ValueError("Config digest or size mismatch")
+        return pinned,metadata(manifest,json.loads(cfg_bytes),selected,platform)
 
     def target_meta(self,target,platform):
         try:
@@ -129,8 +138,9 @@ class Hybrid:
             raise legacy.CommandError("resolve",1,"source metadata unavailable or unsupported") from exc
         if not meta["supported"]:
             raise legacy.CommandError("resolve",1,"unverified layer format; use legacy docker explicitly")
-        if equivalent(meta,self.target_meta(target,platform)):
+        if skip_equivalent(meta,self.target_meta(target,platform)):
             return "skipped","verified matching remote metadata"
+        legacy.disk_check()
         engine=route(meta)
         if engine=="skopeo":
             try:
@@ -145,6 +155,9 @@ class Hybrid:
         if engine!="skopeo":
             legacy.copy_one(dict(row,source=pinned,platform=platform),self.registry,self.namespace,
                             self.pull_seconds,self.push_seconds)
-        if not equivalent(meta,self.target_meta(target,platform)):
+        dest=self.target_meta(target,platform)
+        if not equivalent(meta,dest):
             raise legacy.CommandError("verify",1,"destination metadata not equivalent")
+        if engine=="skopeo" and (not skip_equivalent(meta,dest) or meta["manifest"]!=dest["manifest"]):
+            raise legacy.CommandError("verify",1,"preserve-digests verification failed")
         return "success",engine+"; metadata verified"
