@@ -221,13 +221,55 @@ def load_record(run,identity,baseline=False):
         history_error(run,"baseline" if baseline else "plan",exc)
         return None
 
+def execution_key(repo,run):
+    """Order by execution time, never metadata modification time.
+
+    A rerun keeps its original run ID and creation time. Resolve its latest
+    attempt's own job timestamps; if not provable, history is unsafe.
+    """
+    attempt=run["run_attempt"]
+    if not isinstance(attempt,int) or isinstance(attempt,bool) or attempt<1:
+        raise ValueError("Invalid run attempt")
+    created=run["created_at"]
+    pattern=r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+    if not isinstance(created,str) or not re.fullmatch(pattern,created):
+        raise ValueError("Invalid run timestamp")
+    if attempt==1:
+        return created,run["id"]
+    result=api(f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
+    jobs=result["jobs"]
+    if not jobs or result["total_count"]!=len(jobs):
+        raise ValueError("Incomplete rerun execution history")
+    # Prefer production job start; partial reruns can omit the production job,
+    # so use the latest job start in that case. Do not trust updated_at.
+    build=[j for j in jobs if j.get("name")=="Pull"]
+    candidates=build or jobs
+    times=[j.get("started_at") for j in candidates if j.get("started_at")]
+    if not times or any(not isinstance(t,str) or not re.fullmatch(pattern,t) or t<created for t in times):
+        raise ValueError("Unverified rerun execution timestamp")
+    return max(times),run["id"]
+
 def completed_runs(repo,identity):
-    endpoint = f"repos/{repo}/actions/workflows/docker.yaml/runs?branch=main&status=completed&per_page=100"
-    runs = api(endpoint)["workflow_runs"]
-    runs = [x for x in runs if str(x["id"]) != identity["run_id"]
-            and x["event"] in ("push","workflow_dispatch") and x["head_branch"]=="main"
-            and x.get("status")=="completed"]
-    return sorted(runs,key=lambda x:(x["updated_at"],x["id"]),reverse=True)
+    endpoint=f"repos/{repo}/actions/workflows/docker.yaml/runs?branch=main&status=completed&per_page=100"
+    # Old runs can be re-executed. Do not silently drop them just because
+    # their original creation time is beyond the first page.
+    runs=[]
+    for page in range(1,11):
+        response=api(endpoint+f"&page={page}")
+        batch=response["workflow_runs"]
+        runs.extend(batch)
+        if len(runs)>=response["total_count"]:
+            break
+        if len(batch)!=100:
+            raise ValueError("Incomplete workflow history")
+    else:
+        raise ValueError("Workflow history exceeds safe scan limit")
+    if len({r["id"] for r in runs})!=len(runs):
+        raise ValueError("Workflow history changed during pagination")
+    runs=[x for x in runs if str(x["id"])!=identity["run_id"]
+          and x["event"] in ("push","workflow_dispatch") and x["head_branch"]=="main"
+          and x.get("status")=="completed"]
+    return sorted(runs,key=lambda x:execution_key(repo,x),reverse=True)
 
 def artifact_names(repo,run):
     return {a["name"] for a in api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
@@ -342,6 +384,11 @@ def history(repo, identity):
         latest={}
         for run in runs:
             print(f"Inspecting history run {run['id']} ({run['conclusion' ]})",flush=True)
+            # A partial rerun may omit writes from earlier attempts. Never
+            # accept a rerun as a fresh baseline or narrow its compensation.
+            if run["run_attempt"]!=1:
+                print("Intervening rerun: use full sync",flush=True)
+                return None,set()
             names=artifact_names(repo,run)
             attempt=str(run["run_attempt"])
             if run["conclusion"]=="success" and BASE_PREFIX+attempt in names:
