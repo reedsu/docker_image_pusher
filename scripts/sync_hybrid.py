@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import subprocess
+import time
 import sync_images as legacy
 
 SHA = re.compile(r"sha256:[a-f0-9]{64}")
@@ -142,19 +143,24 @@ class Hybrid:
             return "skipped","verified matching remote metadata"
         legacy.disk_check()
         engine=route(meta)
+        push_budget=self.push_seconds
         if engine=="skopeo":
             try:
-                legacy.retry(lambda:legacy.logged(["skopeo","copy","--authfile",self.authfile,
+                copy_start=time.monotonic()
+                legacy.retry_budgeted(lambda remaining:legacy.logged(["skopeo","copy","--authfile",self.authfile,
                     "--preserve-digests","docker://"+pinned,"docker://"+target],
-                    "skopeo-copy",self.push_seconds),"skopeo-copy")
+                    "skopeo-copy",remaining),"skopeo-copy",push_budget)
             except legacy.CommandError as exc:
                 if legacy.classify(exc)!="compatibility":
                     raise
                 print("Skopeo compatibility error; using Docker",flush=True)
                 engine="docker-fallback"
+                push_budget -= time.monotonic()-copy_start
+                if push_budget <= 1:
+                    raise legacy.CommandError("push",124,"transfer budget exhausted")
         if engine!="skopeo":
             legacy.copy_one(dict(row,source=pinned,platform=platform),self.registry,self.namespace,
-                            self.pull_seconds,self.push_seconds)
+                            self.pull_seconds,push_budget)
         dest=self.target_meta(target,platform)
         if not equivalent(meta,dest):
             raise legacy.CommandError("verify",1,"destination metadata not equivalent")

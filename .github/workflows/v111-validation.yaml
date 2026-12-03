@@ -1,0 +1,49 @@
+name: V1.1.1 resilience validation
+on:
+  push:
+    branches: ['fix/v1-1-1-sync-resilience']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/v111-validation.yaml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+  isolated:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Skopeo
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            timeout 300 sudo apt-get update -qq
+            timeout 300 sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
+      - name: Isolated FFmpeg and control
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 tests/v111_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v111-ffmpeg-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v111-ffmpeg.json
+          if-no-files-found: warn
