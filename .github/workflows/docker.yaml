@@ -15,8 +15,8 @@ on:
       sync_engine:
         description: "Transfer engine (docker = legacy rollback, auto = hybrid)"
         type: choice
-        default: docker
-        options: [docker, auto]
+        default: auto
+        options: [auto, docker]
       pull_timeout:
         description: "Total pull budget in minutes including retries (1-120)"
         type: string
@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      SYNC_ENGINE: ${{ inputs.sync_engine || vars.SYNC_ENGINE || 'docker' }}
+      SYNC_ENGINE: ${{ inputs.sync_engine || vars.SYNC_ENGINE || 'auto' }}
     concurrency:
       group: docker-image-pusher
       cancel-in-progress: false
@@ -176,7 +176,7 @@ jobs:
         df -i /
 
 
-    - name: Prepare Skopeo for opt-in hybrid mode
+    - name: Prepare Skopeo for hybrid mode
       if: steps.plan.outputs.needs_sync == 'true' && env.SYNC_ENGINE == 'auto'
       run: |
         set -euo pipefail
