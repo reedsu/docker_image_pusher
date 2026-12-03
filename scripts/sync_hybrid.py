@@ -5,6 +5,7 @@ import re
 import subprocess
 import time
 import sync_images as legacy
+from plan_sync import proof_valid
 
 SHA = re.compile(r"sha256:[a-f0-9]{64}")
 GZIP = {"application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -81,6 +82,12 @@ def skip_equivalent(a,b):
     return bool(equivalent(a,b) and a["layers"]==b["layers"] and a["sizes"]==b["sizes"]
                 and [t in ZSTD for t in a["types"]]==[t in ZSTD for t in b["types"]])
 
+def proof_matches(proof,source,dest):
+    return bool(proof_valid(proof) and equivalent(source,dest)
+                and proof["source_manifest"]==source["manifest"]
+                and proof["target_manifest"]==dest["manifest"]
+                and proof["config"]==source["config"])
+
 def route(meta):
     return "skopeo" if meta["supported"] and all(t in GZIP for t in meta["types"]) else "docker"
 
@@ -91,6 +98,8 @@ class Hybrid:
         self.authfile=authfile
         self.pull_seconds=pull_seconds
         self.push_seconds=push_seconds
+        self.proofs={}
+        self.last_proof=None
 
     def login(self,user,password):
         legacy.retry(lambda:legacy.logged(["skopeo","login","--authfile",self.authfile,"--username",user,
@@ -129,6 +138,7 @@ class Hybrid:
             return None
 
     def copy(self,row):
+        self.last_proof=None
         platform=row["platform"] or "linux/amd64"
         source=canonical(row["source"])
         target=self.registry+"/"+self.namespace+"/"+row["target"]
@@ -139,8 +149,13 @@ class Hybrid:
             raise legacy.CommandError("resolve",1,"source metadata unavailable or unsupported") from exc
         if not meta["supported"]:
             raise legacy.CommandError("resolve",1,"unverified layer format; use legacy docker explicitly")
-        if skip_equivalent(meta,self.target_meta(target,platform)):
+        current=self.target_meta(target,platform)
+        if skip_equivalent(meta,current):
             return "skipped","verified matching remote metadata"
+        proof=self.proofs.get(row["target"])
+        if proof_matches(proof,meta,current):
+            self.last_proof=proof
+            return "skipped","verified prior Docker transfer proof"
         legacy.disk_check()
         engine=route(meta)
         push_budget=self.push_seconds
@@ -158,12 +173,18 @@ class Hybrid:
                 push_budget -= time.monotonic()-copy_start
                 if push_budget <= 1:
                     raise legacy.CommandError("push",124,"transfer budget exhausted")
+        pushed=None
         if engine!="skopeo":
-            legacy.copy_one(dict(row,source=pinned,platform=platform),self.registry,self.namespace,
+            pushed=legacy.copy_one(dict(row,source=pinned,platform=platform),self.registry,self.namespace,
                             self.pull_seconds,push_budget)
         dest=self.target_meta(target,platform)
         if not equivalent(meta,dest):
             raise legacy.CommandError("verify",1,"destination metadata not equivalent")
         if engine=="skopeo" and (not skip_equivalent(meta,dest) or meta["manifest"]!=dest["manifest"]):
             raise legacy.CommandError("verify",1,"preserve-digests verification failed")
+        if engine!="skopeo" and pushed==dest["manifest"]:
+            proof={"kind":"docker-push-v1","source_manifest":meta["manifest"],
+                   "target_manifest":dest["manifest"],"config":meta["config"]}
+            if proof_valid(proof):
+                self.last_proof=proof
         return "success",engine+"; metadata verified"

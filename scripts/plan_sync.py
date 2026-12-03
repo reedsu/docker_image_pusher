@@ -10,6 +10,8 @@ import tempfile
 SCHEMA = 1
 PLAN_PREFIX = "sync-plan-v1-attempt-"
 BASE_PREFIX = "sync-baseline-v1-attempt-"
+RESULT_PREFIX = "sync-results-v1-attempt-"
+DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 REF = re.compile(r"[a-z0-9][a-z0-9._:/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?")
 PLATFORM = re.compile(r"[a-z0-9]+/[a-z0-9_]+(?:/[a-z0-9_.-]+)?")
 REPO_NAME = re.compile(r"[a-z0-9]+(?:[._-]+[a-z0-9]+)*")
@@ -158,48 +160,157 @@ def load_record(run, identity, baseline=False):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
 
-def history(repo, identity):
+def completed_runs(repo,identity):
     endpoint = f"repos/{repo}/actions/workflows/docker.yaml/runs?branch=main&status=completed&per_page=100"
-    try:
-        runs = api(endpoint)["workflow_runs"]
-    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
-        print("Cannot retrieve history; fall back to full sync", flush=True)
-        return None, set()
+    runs = api(endpoint)["workflow_runs"]
     runs = [x for x in runs if str(x["id"]) != identity["run_id"]
-            and x["event"] in ("push", "workflow_dispatch") and x["head_branch"] == "main"]
-    runs.sort(key=lambda x: (x["updated_at"], x["id"]), reverse=True)
-    # Only attempt downloads for runs which advertise our artifact names.
-    # Legacy runs have none. Any unknown newer execution makes the baseline unsafe.
-    dirty = set()
-    unknown = False
-    for run in runs:
-        try:
-            artifacts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
-            names = {a["name"] for a in artifacts if not a["expired"]}
-        except (OSError, KeyError, ValueError, subprocess.SubprocessError):
-            return None, set()
-        if run["conclusion"] == "success" and BASE_PREFIX + str(run["run_attempt"]) in names:
-            baseline = load_record(run, identity, baseline=True)
-            if baseline is not None:
-                if unknown:
-                    print("An intervening run has no trustworthy plan; use full sync", flush=True)
-                    return None, set()
-                print(f"Using successful baseline run {run['id']}", flush=True)
-                return baseline["mapping"], dirty
-        if PLAN_PREFIX + str(run["run_attempt"]) in names:
-            previous = load_record(run, identity)
+            and x["event"] in ("push","workflow_dispatch") and x["head_branch"]=="main"
+            and x.get("status")=="completed"]
+    return sorted(runs,key=lambda x:(x["updated_at"],x["id"]),reverse=True)
+
+def artifact_names(repo,run):
+    return {a["name"] for a in api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+            if not a["expired"]}
+
+def prewrite_cancelled(repo,run):
+    """Only waive missing-plan compensation with affirmative attempt-specific proof.
+    Narrow case: prerequisite test did not pass; production job never started.
+    Unknown workflows, multiple attempts or incomplete API responses stay conservative.
+    """
+    if run.get("conclusion")!="cancelled" or run.get("run_attempt")!=1:
+        return False
+    try:
+        sha=run["head_sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}",sha):
+            return False
+        workflow=command(["git","show",sha+":.github/workflows/docker.yaml"])
+        required=("    needs: test\n","name: Pull\n","name: Validate sync logic\n",
+                  "name: Persist attempted plan before any registry writes\n","run: python3 scripts/sync_images.py\n")
+        if not all(x in workflow for x in required):
+            return False
+        result=api(f"repos/{repo}/actions/runs/{run['id']}/attempts/1/jobs?per_page=100")
+        jobs=result["jobs"]
+        if result["total_count"]!=2 or len(jobs)!=2:
+            return False
+        by_name={j["name"]:j for j in jobs}
+        test,build=by_name["Validate sync logic"],by_name["Pull"]
+        return (test["status"]=="completed" and test["conclusion"] in ("cancelled","failure")
+                and build["status"]=="completed" and build["conclusion"] in ("cancelled","skipped")
+                and build.get("steps")==[])
+        # GitHub can assign a started_at timestamp to a cancelled job with zero steps.
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        return False
+
+def validate_results(data,plan):
+    if not isinstance(data,dict) or data.get("schema") not in (1,2) or data.get("finished") is not True:
+        raise ValueError("Incomplete result")
+    if any(data.get(k)!=plan[k] for k in ("sha","run_id","attempt","mode")):
+        raise ValueError("Result identity mismatch")
+    if data.get("schema")==2 and any(data.get(k)!=plan.get(k) for k in ("repository","destination")):
+        raise ValueError("Result destination mismatch")
+    if data.get("engine") not in ("docker","auto"):
+        raise ValueError("Unknown engine")
+    entries=data["results"]
+    if not isinstance(entries,list) or len(entries)!=len(plan["pending"]):
+        raise ValueError("Result count mismatch")
+    expected={r["target"]:r for r in plan["pending"]}
+    actual={}
+    for entry in entries:
+        row={k:entry[k] for k in ("source","platform","target")}
+        if row["target"] in actual or expected.get(row["target"])!=row:
+            raise ValueError("Result mapping mismatch")
+        if entry["state"] not in ("success","skipped","failed","not_run"):
+            raise ValueError("Unknown result state")
+        actual[row["target"]]=entry
+    return data
+
+def load_results(run,identity,plan):
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            command(["gh","run","download",str(run["id"]),"--repo",identity["repository"],
+                     "--name",RESULT_PREFIX+str(run["run_attempt"]),"--dir",directory],90)
+            path=Path(directory)/"sync-results.json"
+            if path.stat().st_size>2_000_000:
+                raise ValueError("Oversized result")
+            return validate_results(json.loads(path.read_text()),plan)
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        return None
+
+def proof_valid(proof):
+    return (isinstance(proof,dict) and proof.get("kind")=="docker-push-v1"
+            and all(isinstance(proof.get(k),str) and DIGEST.fullmatch(proof[k])
+                    for k in ("source_manifest","target_manifest","config")))
+
+def load_proofs(repo,identity,rows):
+    """Reuse only authenticated main workflow artifacts paired with validated plans.
+    Proofs are hints: live source and destination digests must still match.
+    No historical proof is inferred from metadata or older logs.
+    """
+    wanted={r["target"]:r for r in rows}
+    proofs={}
+    try:
+        for run in completed_runs(repo,identity)[:12]:
+            names=artifact_names(repo,run)
+            attempt=str(run["run_attempt"])
+            if not {PLAN_PREFIX+attempt,RESULT_PREFIX+attempt} <= names:
+                continue
+            plan=load_record(run,identity)
+            if plan is None:
+                continue
+            report=load_results(run,identity,plan)
+            if not report or report["schema"]!=2 or report["engine"]!="auto":
+                continue
+            for entry in report["results"]:
+                target=entry["target"]
+                if target in proofs or target not in wanted:
+                    continue
+                if any(entry[k]!=wanted[target][k] for k in ("source","platform","target")):
+                    continue
+                if entry["state"] in ("success","skipped") and proof_valid(entry.get("proof")):
+                    proofs[target]=entry["proof"]
+            if len(proofs)==len(wanted):
+                break
+    except (OSError,KeyError,ValueError,TypeError,subprocess.SubprocessError):
+        print("Proof history unavailable; use strict digest checks",flush=True)
+    print(f"Loaded {len(proofs)} verified transfer proof(s)",flush=True)
+    return proofs
+
+def history(repo, identity):
+    try:
+        runs=completed_runs(repo,identity)
+        current={r["target"]:r for r in current_mapping(identity["sha"])}
+        # Newest execution affecting each target wins. An older success cannot
+        # clear a newer failed or uncertain write.
+        latest={}
+        for run in runs:
+            names=artifact_names(repo,run)
+            attempt=str(run["run_attempt"])
+            if run["conclusion"]=="success" and BASE_PREFIX+attempt in names:
+                baseline=load_record(run,identity,baseline=True)
+                if baseline is not None:
+                    dirty={t for t,(row,state) in latest.items()
+                           if state not in ("success","skipped") or current.get(t)!=row}
+                    print(f"Using successful baseline run {run['id']}; {len(dirty)} compensation target(s)",flush=True)
+                    return baseline["mapping"],dirty
+            if PLAN_PREFIX+attempt not in names:
+                if prewrite_cancelled(repo,run):
+                    print(f"Ignoring cancelled pre-write run {run['id']}",flush=True)
+                    continue
+                print("An intervening run has no trustworthy plan; use full sync",flush=True)
+                return None,set()
+            previous=load_record(run,identity)
             if previous is None:
-                unknown = True
-            else:
-                # Conservative compensation: a prior selected or failed run may
-                # have overwritten a target even if the current file was reverted.
-                dirty.update(x["target"] for x in previous["pending"])
-        else:
-            unknown = True
-        # A legacy or missing plan forces full sync; no need to search older runs.
-        if unknown:
-            return None, set()
-    return None, set()
+                return None,set()
+            report=None
+            if run.get("run_attempt")==1 and RESULT_PREFIX+attempt in names:
+                report=load_results(run,identity,previous)
+            states={x["target"]:x["state"] for x in report["results"]} if report else {}
+            for row in previous["pending"]:
+                latest.setdefault(row["target"],(row,states.get(row["target"],"unknown")))
+        return None,set()
+    except (OSError,KeyError,ValueError,TypeError,subprocess.SubprocessError):
+        print("Cannot verify history; fall back to full sync",flush=True)
+        return None,set()
 
 def ensure_no_legacy_overlap(repo, identity):
     for status in ("in_progress", "queued"):
@@ -245,6 +356,8 @@ def main():
     path = Path(os.environ["RUNNER_TEMP"]) / "image-sync-plan"
     path.mkdir(exist_ok=True)
     (path / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    if pending and os.environ.get("SYNC_ENGINE")=="auto":
+        (path/"transfer-proofs.json").write_text(json.dumps(load_proofs(repo,identity,pending),indent=2)+"\n")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"needs_sync={'true' if pending else 'false'}\n")
         output.write(f"complete={'true' if mode in ('full','incremental') else 'false'}\n")
