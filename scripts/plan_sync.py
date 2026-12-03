@@ -1,11 +1,13 @@
 """Plan serial registry copies without shell interpolation. Run only on main."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import zipfile
 
 SCHEMA = 1
 PLAN_PREFIX = "sync-plan-v1-attempt-"
@@ -133,7 +135,7 @@ def validate(data, run, identity, baseline=False):
                 "destination": identity["destination"], "sha": run["head_sha"],
                 "run_id": str(run["id"]), "attempt": str(run["run_attempt"])}
     if not isinstance(data, dict) or any(data.get(k) != v for k,v in expected.items()):
-        raise ValueError("Snapshot identity mismatch")
+        raise ValueError("Snapshot identity mismatch: "+",".join(k for k,v in expected.items() if not isinstance(data,dict) or data.get(k)!=v))
     rows = current_mapping(run["head_sha"])
     if data.get("mapping") != rows:
         raise ValueError("Snapshot does not match its source commit")
@@ -146,18 +148,77 @@ def validate(data, run, identity, baseline=False):
         raise ValueError("Not a completed global baseline")
     return data
 
-def load_record(run, identity, baseline=False):
-    prefix = BASE_PREFIX if baseline else PLAN_PREFIX
-    name = prefix + str(run["run_attempt"])
+def read_artifact(run,identity,name,filename):
+    """Download by exact run-scoped artifact ID, with named CLI fallback."""
+    repo=identity["repository"]
+    artifacts=api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+    matches=[a for a in artifacts if a.get("name")==name and a.get("expired") is False]
+    if len(matches)!=1:
+        raise ValueError("Missing or ambiguous artifact")
+    artifact=matches[0]
+    aid=artifact["id"]
+    if not isinstance(aid,int) or aid<=0:
+        raise ValueError("Invalid artifact ID")
+    owner=artifact.get("workflow_run")
+    if owner and (owner.get("id")!=run["id"] or owner.get("head_sha")!=run["head_sha"] or owner.get("head_branch")!="main"):
+        raise ValueError("Artifact run identity mismatch")
+    size=artifact.get("size_in_bytes")
+    if not isinstance(size,int) or not 0<size<=2_000_000:
+        raise ValueError("Invalid artifact archive size")
     try:
-        with tempfile.TemporaryDirectory() as directory:
-            command(["gh", "run", "download", str(run["id"]), "--repo", identity["repository"],
-                     "--name", name, "--dir", directory], 90)
-            path = Path(directory) / "plan.json"
-            if path.stat().st_size > 2_000_000:
-                raise ValueError("Oversized snapshot")
-            return validate(json.loads(path.read_text()), run, identity, baseline)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        archive=subprocess.check_output(["gh","api",f"repos/{repo}/actions/artifacts/{aid}/zip"],
+                                        stderr=subprocess.DEVNULL,timeout=90)
+    except (OSError,subprocess.SubprocessError) as exc:
+        print(f"Artifact {aid}: direct download unavailable ({type(exc).__name__})",flush=True)
+        archive=None
+    if archive is not None and not zipfile.is_zipfile(io.BytesIO(archive)):
+        print(f"Artifact {aid}: direct response not a ZIP",flush=True)
+        archive=None
+    if archive is not None:
+        if len(archive)!=size:
+            raise ValueError("Artifact archive size mismatch")
+        expected=artifact.get("digest")
+        if expected is not None and expected!="sha256:"+hashlib.sha256(archive).hexdigest():
+            raise ValueError("Artifact archive digest mismatch")
+        with zipfile.ZipFile(io.BytesIO(archive)) as z:
+            if z.namelist()!=[filename] or z.getinfo(filename).file_size>2_000_000:
+                raise ValueError("Unexpected artifact contents")
+            data=json.loads(z.read(filename))
+        print(f"Artifact {aid}: downloaded {filename}",flush=True)
+        return data
+    # Older CLI transport may not return binary content from the API.
+    # Do not bypass archive hash failures with this fallback.
+    with tempfile.TemporaryDirectory() as directory:
+        command(["gh","run","download",str(run["id"]),"--repo",repo,"--name",name,"--dir",directory],90)
+        path=Path(directory)/filename
+        if not path.is_file() or path.is_symlink() or path.stat().st_size>2_000_000:
+            raise ValueError("Missing or oversized artifact file")
+        data=json.loads(path.read_text())
+        print(f"Artifact {aid}: named download decoded {filename} (archive hash unavailable)",flush=True)
+        return data
+
+def history_error(run,kind,exc):
+    safe={"Snapshot does not match its source commit","Invalid snapshot pending list","Invalid snapshot mode",
+          "Not a completed global baseline","Missing or ambiguous artifact","Invalid artifact ID",
+          "Artifact run identity mismatch","Invalid artifact archive size","Artifact archive size mismatch",
+          "Artifact archive digest mismatch","Unexpected artifact contents","Missing or oversized artifact file",
+          "Incomplete result","Result identity mismatch","Result destination mismatch","Unknown engine",
+          "Result count mismatch","Result mapping mismatch","Unknown result state"}
+    message=type(exc).__name__
+    if type(exc) is ValueError:
+        value=str(exc)
+        if value in safe or re.fullmatch(r"Snapshot identity mismatch: (?:schema|repository|destination|sha|run_id|attempt)(?:,(?:schema|repository|destination|sha|run_id|attempt))*",value):
+            message=value
+    print(f"History run {run['id']} {kind} rejected: {message}",flush=True)
+
+def load_record(run,identity,baseline=False):
+    name=(BASE_PREFIX if baseline else PLAN_PREFIX)+str(run["run_attempt"])
+    try:
+        data=validate(read_artifact(run,identity,name,"plan.json"),run,identity,baseline)
+        print(f"History run {run['id']}: {'baseline' if baseline else 'plan'} validated",flush=True)
+        return data
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,zipfile.BadZipFile) as exc:
+        history_error(run,"baseline" if baseline else "plan",exc)
         return None
 
 def completed_runs(repo,identity):
@@ -226,14 +287,11 @@ def validate_results(data,plan):
 
 def load_results(run,identity,plan):
     try:
-        with tempfile.TemporaryDirectory() as directory:
-            command(["gh","run","download",str(run["id"]),"--repo",identity["repository"],
-                     "--name",RESULT_PREFIX+str(run["run_attempt"]),"--dir",directory],90)
-            path=Path(directory)/"sync-results.json"
-            if path.stat().st_size>2_000_000:
-                raise ValueError("Oversized result")
-            return validate_results(json.loads(path.read_text()),plan)
-    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        data=validate_results(read_artifact(run,identity,RESULT_PREFIX+str(run["run_attempt"]),"sync-results.json"),plan)
+        print(f"History run {run['id']}: results validated",flush=True)
+        return data
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,zipfile.BadZipFile) as exc:
+        history_error(run,"results",exc)
         return None
 
 def proof_valid(proof):
@@ -283,6 +341,7 @@ def history(repo, identity):
         # clear a newer failed or uncertain write.
         latest={}
         for run in runs:
+            print(f"Inspecting history run {run['id']} ({run['conclusion' ]})",flush=True)
             names=artifact_names(repo,run)
             attempt=str(run["run_attempt"])
             if run["conclusion"]=="success" and BASE_PREFIX+attempt in names:
@@ -308,8 +367,8 @@ def history(repo, identity):
             for row in previous["pending"]:
                 latest.setdefault(row["target"],(row,states.get(row["target"],"unknown")))
         return None,set()
-    except (OSError,KeyError,ValueError,TypeError,subprocess.SubprocessError):
-        print("Cannot verify history; fall back to full sync",flush=True)
+    except (OSError,KeyError,ValueError,TypeError,subprocess.SubprocessError) as exc:
+        print(f"Cannot verify history ({type(exc).__name__}); fall back to full sync",flush=True)
         return None,set()
 
 def ensure_no_legacy_overlap(repo, identity):
