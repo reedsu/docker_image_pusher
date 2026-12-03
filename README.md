@@ -38,6 +38,16 @@ Fork本项目<br>
 ALIYUN_NAME_SPACE,ALIYUN_REGISTRY_USER，ALIYUN_REGISTRY_PASSWORD，ALIYUN_REGISTRY<br>
 配置成环境变量
 
+### 同步模式与传输引擎（V1.1.2）
+
+默认使用 `auto`：优先使用 Skopeo 保留镜像格式；遇到需要 Docker 兼容转存的镜像时自动使用 Docker。已验证相同的镜像直接跳过，不重复上传。
+
+- 手动运行：Actions → Docker → Run workflow。默认 `full + auto`，可选择 `incremental`（清单变化及失败补偿）或 `selected`（指定镜像）。
+- 修改 images.txt：自动按增量模式执行。仓库变量 SYNC_ENGINE（如存在）可以覆盖自动触发的默认引擎。
+- 回退：手动选择 `docker`；如需临时回退自动触发的任务，在 Settings → Secrets and variables → Actions → Variables 中将 SYNC_ENGINE 设置为 docker。
+- 增量模式仅检查清单变化及历史失败补偿，不会轮询全部上游标签；需要检查全部上游更新时使用 full。
+- 成功转存结果和基准以 Actions artifacts 保存90天。历史记录无法校验时保守回退，避免遗漏同步。
+
 ### 添加镜像
 打开images.txt文件，添加你想要的镜像 
 可以加tag，也可以不用(默认latest)<br>
