@@ -18,11 +18,11 @@ on:
         default: docker
         options: [docker, auto]
       pull_timeout:
-        description: "Pull timeout in minutes (1-120)"
+        description: "Total pull budget in minutes including retries (1-120)"
         type: string
         default: '30'
       push_timeout:
-        description: "Push timeout in minutes (1-120)"
+        description: "Total push/copy budget in minutes including retries (1-120)"
         type: string
         default: '30'
   push:
@@ -196,6 +196,15 @@ jobs:
         PULL_TIMEOUT_MINUTES: ${{ inputs.pull_timeout || '30' }}
         PUSH_TIMEOUT_MINUTES: ${{ inputs.push_timeout || '30' }}
       run: python3 scripts/sync_images.py
+
+    - name: Upload per-image results
+      if: ${{ always() && steps.plan.outputs.needs_sync == 'true' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: sync-results-v1-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/image-sync-plan/sync-results.json
+        if-no-files-found: warn
+        retention-days: 90
 
     - name: Save completed global baseline
       if: success() && steps.plan.outputs.complete == 'true'

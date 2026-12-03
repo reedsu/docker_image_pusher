@@ -7,21 +7,15 @@ import tempfile
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import threading
 import time
 
 from plan_sync import destination_id
+from sync_errors import CommandError, GlobalError
 
 MIN_BYTES = 8 * 1024**3
 DELAYS = (10, 30)
-
-class CommandError(Exception):
-    def __init__(self, stage, code, tail):
-        super().__init__(f"{stage}: exit {code}")
-        self.stage, self.code, self.tail = stage, code, tail.lower()
-
-class GlobalError(Exception):
-    pass
 
 def capture(args, timeout=30):
     return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=timeout).strip()
@@ -94,6 +88,30 @@ def retry(operation, stage):
             print(f"{stage}: transient error; retry {attempt+1} after {DELAYS[attempt]}s", flush=True)
             time.sleep(DELAYS[attempt])
 
+def retry_budgeted(operation, stage, budget_seconds):
+    """One total transfer-stage budget, including all retries and backoff."""
+    deadline = time.monotonic() + budget_seconds
+    last = None
+    for attempt in range(len(DELAYS)+1):
+        remaining = deadline-time.monotonic()
+        if remaining <= 0:
+            raise last or CommandError(stage,124,"retry budget exhausted")
+        try:
+            return operation(remaining)
+        except CommandError as exc:
+            last = exc
+            kind = classify(exc)
+            if kind == "global":
+                raise GlobalError(f"{stage}: storage, daemon or registry authentication failure") from exc
+            if kind != "temporary" or attempt == len(DELAYS):
+                raise
+            delay = DELAYS[attempt]
+            if deadline-time.monotonic() <= delay+1:
+                print(f"{stage}: total retry budget exhausted",flush=True)
+                raise
+            print(f"{stage}: transient error; retry {attempt+1} after {delay}s (shared time budget)",flush=True)
+            time.sleep(delay)
+
 def login_registry(registry,user,password):
     retry(lambda: logged(["docker","login","--username",user,"--password-stdin",registry],"login",60,password),"login")
 
@@ -135,7 +153,7 @@ def copy_one(row, registry, namespace, pull_seconds, push_seconds):
     target_existed = inspect(target) is not None
     platform_args = ["--platform", platform] if platform else []
     try:
-        retry(lambda: logged(["docker", "pull", *platform_args, source], "pull", pull_seconds), "pull")
+        retry_budgeted(lambda remaining: logged(["docker", "pull", *platform_args, source], "pull", remaining), "pull", pull_seconds)
         image = inspect(source)
         if image is None:
             raise CommandError("inspect", 1, "pulled image not found")
@@ -148,7 +166,7 @@ def copy_one(row, registry, namespace, pull_seconds, push_seconds):
         # Tag by image ID so digest-pinned inputs also work. Explicit platform on
         # push prevents a multi-platform index from changing legacy ARM tag semantics.
         logged(["docker", "tag", image["Id"], target], "tag", 60)
-        retry(lambda: logged(["docker", "push", *platform_args, target], "push", push_seconds), "push")
+        retry_budgeted(lambda remaining: logged(["docker", "push", *platform_args, target], "push", remaining), "push", push_seconds)
     finally:
         cleanup_failed = False
         for ref, existed in ((target, target_existed), (source, source_existed)):
@@ -179,6 +197,21 @@ def write_summary(results, rows):
         for row in rows[len(results):]:
             out.write(f"| {row['source']} | {row['platform'] or 'default'} | not run | 0 | earlier global error |\n")
 
+def persist_results(plan,rows,results,engine,finished=False):
+    """Atomic credential-free progress; unprocessed entries remain explicit."""
+    done = {row["target"]: (state, seconds, reason) for row,state,seconds,reason in results}
+    entries = []
+    for row in rows:
+        state,seconds,reason = done.get(row["target"],("not_run",0,"not executed"))
+        entries.append({**row,"state":state,"seconds":seconds,"reason":reason})
+    report = {"schema":1,"sha":plan["sha"],"run_id":plan["run_id"],
+              "attempt":plan["attempt"],"mode":plan["mode"],"engine":engine,
+              "finished":finished,"results":entries}
+    path = Path(os.environ["RUNNER_TEMP"])/"image-sync-plan"/"sync-results.json"
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(report,indent=2)+"\n")
+    temp.replace(path)
+
 def main():
     plan = json.loads((Path(os.environ["RUNNER_TEMP"]) / "image-sync-plan" / "plan.json").read_text())
     if plan["destination"] != destination_id() or plan["sha"] != os.environ["GITHUB_SHA"]:
@@ -200,6 +233,7 @@ def main():
     auth_dir = None
     hybrid = None
     try:
+        persist_results(plan,rows,results,engine)
         disk_check()
         login_registry(registry,user,password)
         if engine == "auto":
@@ -219,23 +253,33 @@ def main():
             except GlobalError:
                 state, reason, global_failure = "failed", "global storage/daemon/auth/cleanup error", True
             except CommandError as exc:
-                state, reason = "failed", f"{exc.stage}: exit {exc.code} ({classify(exc)})"
+                kind = classify(exc)
+                state, reason = "failed", f"{exc.stage}: exit {exc.code} ({kind})"
+                global_failure = kind == "global"
             except (OSError, ValueError, subprocess.SubprocessError):
                 state, reason, global_failure = "failed", "unexpected local command error", True
-            results.append((row, state, round(time.monotonic()-start), reason))
+            seconds = round(time.monotonic()-start,3)
+            results.append((row,state,seconds,reason))
+            print(f"RESULT {index}/{len(rows)} {row['source']} {state} {seconds:.3f}s: {reason}",flush=True)
+            persist_results(plan,rows,results,engine)
             if global_failure:
                 break
     except (CommandError, GlobalError, OSError, ValueError, subprocess.SubprocessError):
         print("Global setup or authentication failure; no further images will run", flush=True)
         global_failure = True
     finally:
-        write_summary(results, rows)
-        if auth_dir is not None:
-            auth_dir.cleanup()
-        subprocess.run(["docker", "logout", registry], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=30)
+        try:
+            persist_results(plan,rows,results,engine,finished=True)
+            write_summary(results, rows)
+        finally:
+            if auth_dir is not None:
+                auth_dir.cleanup()
+            subprocess.run(["docker", "logout", registry], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
     if global_failure or len(results) != len(rows) or any(x[1] not in ("success", "skipped") for x in results):
         raise SystemExit(1)
 
 if __name__ == "__main__":
+    # Reuse the running CLI module when sync_hybrid imports it.
+    sys.modules.setdefault("sync_images",sys.modules[__name__])
     main()
