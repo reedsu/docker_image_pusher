@@ -1,0 +1,100 @@
+name: V1.1.2 isolated ledger validation
+on:
+  push:
+    branches: ['enhancement/v1-1-2-ledger']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/v112-validation.yaml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+  history:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify actual production history (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+        run: python3 tests/v112_history_smoke.py
+  first:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare local fixture registry
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null || ! command -v zstd >/dev/null; then
+            timeout 300 sudo apt-get update -qq
+            timeout 300 sudo apt-get install -y --no-install-recommends skopeo zstd
+          fi
+          sudo mkdir -p /etc/containers/registries.conf.d
+          printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/99-v112-local.conf >/dev/null
+          python3 tests/v112_fixture.py "$RUNNER_TEMP/v112-fixture/oci"
+      - name: Real tiny Zstd transfer and record
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 tests/v112_smoke.py first "$RUNNER_TEMP/v112-fixture"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v112-fixture-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v112-fixture
+          if-no-files-found: error
+          retention-days: 7
+  repeat:
+    needs: first
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: docker-image-pusher
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v112-fixture-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v112-fixture
+      - name: Prepare local fixture registry
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null || ! command -v zstd >/dev/null; then
+            timeout 300 sudo apt-get update -qq
+            timeout 300 sudo apt-get install -y --no-install-recommends skopeo zstd
+          fi
+          sudo mkdir -p /etc/containers/registries.conf.d
+          printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/99-v112-local.conf >/dev/null
+          python3 tests/v112_fixture.py "$RUNNER_TEMP/v112-fixture/oci"
+      - name: Verify downloaded proof and skip on fresh runner
+        env:
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+          ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+          ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: python3 tests/v112_smoke.py repeat "$RUNNER_TEMP/v112-fixture"

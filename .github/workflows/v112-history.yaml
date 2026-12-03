@@ -1,0 +1,32 @@
+name: V1.1.2 read-only history validation
+on:
+  push:
+    branches: ['enhancement/v1-1-2-history']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/v112-history.yaml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+  history:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify actual production history (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+          ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+        run: python3 tests/v112_history_smoke.py

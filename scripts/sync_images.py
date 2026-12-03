@@ -22,6 +22,7 @@ def capture(args, timeout=30):
 
 def logged(args, stage, timeout, password=None):
     tail = deque(maxlen=80)
+    pushed = set()
     process = subprocess.Popen(args, stdin=subprocess.PIPE if password is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                errors="replace", bufsize=1, start_new_session=True)
@@ -30,6 +31,10 @@ def logged(args, stage, timeout, password=None):
             if password is not None:
                 line = line.replace(password, "***")
             tail.append(line)
+            if stage=="push":
+                match=re.fullmatch(r"\S+: digest: (sha256:[a-f0-9]{64}) size: \d+\s*",line)
+                if match:
+                    pushed.add(match[1])
             print(line, end="", flush=True)
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
@@ -53,6 +58,7 @@ def logged(args, stage, timeout, password=None):
         reader.join(timeout=10)
     if code:
         raise CommandError(stage, code, "".join(tail))
+    return next(iter(pushed)) if len(pushed)==1 else None
 
 def classify(exc):
     text = re.sub(r"\bsha256:[a-f0-9]{64}\b", "", exc.tail)
@@ -166,7 +172,7 @@ def copy_one(row, registry, namespace, pull_seconds, push_seconds):
         # Tag by image ID so digest-pinned inputs also work. Explicit platform on
         # push prevents a multi-platform index from changing legacy ARM tag semantics.
         logged(["docker", "tag", image["Id"], target], "tag", 60)
-        retry_budgeted(lambda remaining: logged(["docker", "push", *platform_args, target], "push", remaining), "push", push_seconds)
+        return retry_budgeted(lambda remaining: logged(["docker", "push", *platform_args, target], "push", remaining), "push", push_seconds)
     finally:
         cleanup_failed = False
         for ref, existed in ((target, target_existed), (source, source_existed)):
@@ -197,14 +203,17 @@ def write_summary(results, rows):
         for row in rows[len(results):]:
             out.write(f"| {row['source']} | {row['platform'] or 'default'} | not run | 0 | earlier global error |\n")
 
-def persist_results(plan,rows,results,engine,finished=False):
+def persist_results(plan,rows,results,engine,finished=False,proofs=None):
     """Atomic credential-free progress; unprocessed entries remain explicit."""
     done = {row["target"]: (state, seconds, reason) for row,state,seconds,reason in results}
     entries = []
     for row in rows:
         state,seconds,reason = done.get(row["target"],("not_run",0,"not executed"))
-        entries.append({**row,"state":state,"seconds":seconds,"reason":reason})
-    report = {"schema":1,"sha":plan["sha"],"run_id":plan["run_id"],
+        entry={**row,"state":state,"seconds":seconds,"reason":reason}
+        if state in ("success","skipped") and row["target"] in (proofs or {}):
+            entry["proof"]=proofs[row["target"]]
+        entries.append(entry)
+    report = {"schema":2,"repository":plan.get("repository"),"destination":plan["destination"],"sha":plan["sha"],"run_id":plan["run_id"],
               "attempt":plan["attempt"],"mode":plan["mode"],"engine":engine,
               "finished":finished,"results":entries}
     path = Path(os.environ["RUNNER_TEMP"])/"image-sync-plan"/"sync-results.json"
@@ -232,14 +241,22 @@ def main():
     global_failure = False
     auth_dir = None
     hybrid = None
+    proofs={}
     try:
-        persist_results(plan,rows,results,engine)
+        persist_results(plan,rows,results,engine,proofs=proofs)
         disk_check()
         login_registry(registry,user,password)
         if engine == "auto":
             from sync_hybrid import Hybrid
             auth_dir = tempfile.TemporaryDirectory(prefix="image-sync-auth-")
             hybrid = Hybrid(registry, namespace, str(Path(auth_dir.name) / "auth.json"), pull_seconds, push_seconds)
+            proof_path=Path(os.environ["RUNNER_TEMP"])/"image-sync-plan"/"transfer-proofs.json"
+            if proof_path.is_file():
+                try:
+                    hybrid.proofs=json.loads(proof_path.read_text())
+                    if not isinstance(hybrid.proofs,dict): hybrid.proofs={}
+                except (OSError,ValueError):
+                    hybrid.proofs={}
             hybrid.login(user, password)
         for index, row in enumerate(rows, 1):
             print(f"\n[{index}/{len(rows)}] {row['source']} ({row['platform'] or 'default'})", flush=True)
@@ -248,6 +265,8 @@ def main():
             try:
                 if hybrid:
                     state, reason = hybrid.copy(row)
+                    if hybrid.last_proof is not None:
+                        proofs[row["target"]]=hybrid.last_proof
                 else:
                     copy_one(row, registry, namespace, pull_seconds, push_seconds)
             except GlobalError:
@@ -261,7 +280,7 @@ def main():
             seconds = round(time.monotonic()-start,3)
             results.append((row,state,seconds,reason))
             print(f"RESULT {index}/{len(rows)} {row['source']} {state} {seconds:.3f}s: {reason}",flush=True)
-            persist_results(plan,rows,results,engine)
+            persist_results(plan,rows,results,engine,proofs=proofs)
             if global_failure:
                 break
     except (CommandError, GlobalError, OSError, ValueError, subprocess.SubprocessError):
@@ -269,7 +288,7 @@ def main():
         global_failure = True
     finally:
         try:
-            persist_results(plan,rows,results,engine,finished=True)
+            persist_results(plan,rows,results,engine,finished=True,proofs=proofs)
             write_summary(results, rows)
         finally:
             if auth_dir is not None:
